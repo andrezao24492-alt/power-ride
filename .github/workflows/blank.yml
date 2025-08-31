@@ -1,0 +1,616 @@
+import pygame
+import random
+import sys
+import time
+import socket
+import os
+import math
+
+# ---------------- CONFIGURAÇÕES ----------------
+LARGURA_PC, ALTURA_PC = 800, 600
+LARGURA_MOBILE, ALTURA_MOBILE = 480, 800
+FPS = 60
+
+# Cores
+BRANCO = (255, 255, 255)
+VERDE = (0, 200, 0)
+VERMELHO = (200, 0, 0)
+CINZA = (50, 50, 50)
+AMARELO = (255, 255, 0)
+AZUL_CARRO = (0, 0, 180)
+VERMELHO_OBS = (180, 0, 0)
+AZUL_TI = (0, 150, 255)
+PRETO = (0, 0, 0)
+ROSA = (255, 0, 255)
+LARANJA = (255, 165, 0)
+COR_SETA = AZUL_TI
+COR_SETA_HOVER = (0, 200, 255)
+
+# ---------------- INICIALIZAÇÃO ----------------
+pygame.init()
+tela = pygame.display.set_mode((LARGURA_PC, ALTURA_PC))
+pygame.display.set_caption("Power Ride")
+relogio = pygame.time.Clock()
+fonte = pygame.font.SysFont(None, 38)
+
+# ---------------- FUNÇÕES DE IMAGEM ----------------
+def criar_carro_surface(cor):
+    surf = pygame.Surface((50, 100), pygame.SRCALPHA)
+    pygame.draw.rect(surf, cor, (0, 0, 50, 100), border_radius=8)
+    pygame.draw.rect(surf, AMARELO, (5, 10, 10, 10))
+    pygame.draw.rect(surf, AMARELO, (35, 10, 10, 10))
+    return surf
+
+def criar_obstaculo_surface():
+    surf = pygame.Surface((50, 50), pygame.SRCALPHA)
+    pygame.draw.rect(surf, VERMELHO_OBS, (0, 0, 50, 50), border_radius=5)
+    pygame.draw.rect(surf, BRANCO, (10, 20, 30, 10))
+    return surf
+
+def criar_tiro_surface(cor):
+    surf = pygame.Surface((10, 20), pygame.SRCALPHA)
+    pygame.draw.rect(surf, cor, (0, 0, 10, 20))
+    return surf
+
+carro_img_normal = criar_carro_surface(AZUL_CARRO)
+carro_img_amarelo = criar_carro_surface(AMARELO)
+obstaculo_img = criar_obstaculo_surface()
+
+# ---------------- ASfalto (procedural) ----------------
+def gerar_asfalto(width, height, speckle_count=900):
+    """
+    Gera uma superfície tileável de 'asfalto' com pequenas pedras/speckles.
+    Retorna uma Surface do tamanho (width, height).
+    """
+    surf = pygame.Surface((width, height))
+    # base escura
+    base = (30, 30, 30)
+    surf.fill(base)
+
+    # desenha pequenas pedras/variacoes (speckles)
+    for _ in range(speckle_count):
+        # cor varia levemente
+        v = random.randint(20, 60)
+        cor = (v, v, v)
+        x = random.randrange(0, width)
+        y = random.randrange(0, height)
+        r = random.choice([1, 1, 2])  # maioria pequenininha
+        # desenha pequenos pontos/retangulos para textura
+        if random.random() < 0.7:
+            surf.fill(cor, rect=pygame.Rect(x, y, r, r))
+        else:
+            pygame.draw.circle(surf, cor, (x, y), r)
+
+    # uma leve granulação adicional (ruído mais claro)
+    for _ in range(speckle_count // 6):
+        v = random.randint(60, 95)
+        cor = (v, v, v)
+        x = random.randrange(0, width)
+        y = random.randrange(0, height)
+        r = random.choice([1, 2, 3])
+        pygame.draw.circle(surf, cor, (x, y), r)
+
+    # OBS: superfície gerada pode ser usada em tiles/scrolling
+    return surf
+
+# função que desenha faixa tracejada central (opcional)
+def desenhar_faixa_tracejada(surf, largura_faixa=6, dash_len=40, gap=25):
+    w, h = surf.get_size()
+    x = w // 2 - largura_faixa // 2
+    y = 0
+    cor = AMARELO
+    while y < h:
+        pygame.draw.rect(surf, cor, (x, y, largura_faixa, dash_len))
+        y += dash_len + gap
+
+# manager para asfalto (scroll)
+class AsfaltoManager:
+    def __init__(self, width, height, with_center_line=True):
+        self.width = width
+        self.height = height
+        self.surface = gerar_asfalto(width, height)
+        if with_center_line:
+            desenhar_faixa_tracejada(self.surface, largura_faixa=6, dash_len=40, gap=25)
+        # offset vertical para scroll (0..height)
+        self.offset = 0.0
+
+    def draw(self, target_surf, scroll_speed):
+        """
+        Desenha o asfalto com scroll vertical contínuo.
+        scroll_speed = pixels por frame (ou por tick)
+        """
+        self.offset = (self.offset + scroll_speed) % self.height
+        y = int(self.offset)
+        # desenha duas cópias para dar efeito de loop
+        target_surf.blit(self.surface, (0, y))
+        target_surf.blit(self.surface, (0, y - self.height))
+
+    def resize(self, width, height):
+        # recria superfície se o tamanho mudou
+        if width != self.width or height != self.height:
+            self.width, self.height = width, height
+            self.surface = gerar_asfalto(width, height)
+
+# ---------------- CLASSES ----------------
+class Carro:
+    def __init__(self):
+        self.x = LARGURA_PC // 2 - 25
+        self.y = ALTURA_PC - 120
+        self.largura = 50
+        self.altura = 100
+        self.velocidade = 7
+        self.retangulo = pygame.Rect(self.x, self.y, self.largura, self.altura)
+        self.tiros_max = 4
+        self.tempo_ultimo_tiro = [-10, -10, -10, -10]
+        self.habilidade_ativa = False
+
+    def desenhar(self, tempo_jogo):
+        if self.habilidade_ativa:
+            if int(tempo_jogo*5) % 2 == 0:
+                tela.blit(carro_img_amarelo, (self.retangulo.x, self.retangulo.y))
+            else:
+                tela.blit(carro_img_normal, (self.retangulo.x, self.retangulo.y))
+        else:
+            tela.blit(carro_img_normal, (self.retangulo.x, self.retangulo.y))
+
+    def mover(self, esquerda, direita):
+        if esquerda and self.retangulo.left > 0:
+            self.retangulo.x -= self.velocidade
+        if direita and self.retangulo.right < tela.get_width():
+            self.retangulo.x += self.velocidade
+
+    def atirar(self, tiros, tempo_atual):
+        if self.habilidade_ativa:
+            for angulo in [-15, 0, 15]:
+                novo_tiro = TiroEspecial(self.retangulo.centerx - 5, self.retangulo.top, angulo)
+                tiros.append(novo_tiro)
+        else:
+            for i in range(self.tiros_max):
+                if tempo_atual - self.tempo_ultimo_tiro[i] >= 10:
+                    if len(tiros) < self.tiros_max:
+                        novo_tiro = Tiro(self.retangulo.centerx - 5, self.retangulo.top)
+                        tiros.append(novo_tiro)
+                        self.tempo_ultimo_tiro[i] = tempo_atual
+                        break
+
+    def balas_disponiveis(self, tempo_atual):
+        count = 0
+        for t in self.tempo_ultimo_tiro:
+            if tempo_atual - t >= 10:
+                count +=1
+        return count
+
+class Obstaculo:
+    def __init__(self, base_vel):
+        self.largura = 50
+        self.altura = 50
+        self.x = random.randint(0, tela.get_width() - self.largura)
+        self.y = -self.altura
+        self.velocidade = base_vel
+        self.retangulo = pygame.Rect(self.x, self.y, self.largura, self.altura)
+        self.pontuado = False
+
+    def mover(self):
+        self.retangulo.y += self.velocidade
+
+    def desenhar(self):
+        tela.blit(obstaculo_img, (self.retangulo.x, self.retangulo.y))
+
+class Tiro:
+    def __init__(self, x, y):
+        self.largura = 10
+        self.altura = 20
+        self.x = x
+        self.y = y
+        self.velocidade = 15
+        self.retangulo = pygame.Rect(self.x, self.y, self.largura, self.altura)
+        self.img = criar_tiro_surface(AZUL_TI)
+
+    def mover(self):
+        self.retangulo.y -= self.velocidade
+
+    def desenhar(self):
+        tela.blit(self.img, (self.retangulo.x, self.retangulo.y))
+
+class TiroEspecial:
+    def __init__(self, x, y, angulo):
+        self.largura = 10
+        self.altura = 20
+        self.x = x
+        self.y = y
+        self.velocidade = 15
+        self.angulo = math.radians(angulo)
+        self.retangulo = pygame.Rect(self.x, self.y, self.largura, self.altura)
+        self.img = criar_tiro_surface(ROSA)
+
+    def mover(self):
+        self.retangulo.y -= self.velocidade * math.cos(self.angulo)
+        self.retangulo.x += self.velocidade * math.sin(self.angulo)
+
+    def desenhar(self):
+        tela.blit(self.img, (self.retangulo.x, self.retangulo.y))
+
+class PowerUp:
+    def __init__(self):
+        self.raio = 15
+        self.x = random.randint(50, tela.get_width() - 50)
+        self.y = -self.raio
+        self.velocidade = 3
+        self.retangulo = pygame.Rect(self.x - self.raio, self.y - self.raio, self.raio*2, self.raio*2)
+
+    def mover(self):
+        self.y += self.velocidade
+        self.retangulo.y = self.y - self.raio
+
+    def desenhar(self):
+        pygame.draw.circle(tela, ROSA, (self.x, int(self.y)), self.raio)
+
+# ---------------- FUNÇÕES AUXILIARES ----------------
+def mostrar_texto(texto, cor, x, y):
+    img = fonte.render(texto, True, cor)
+    tela.blit(img, (x, y))
+
+def botao(texto, x, y, largura, altura, cor, cor_hover):
+    mouse = pygame.mouse.get_pos()
+    click = pygame.mouse.get_pressed()
+    clicado = False
+
+    if x + largura > mouse[0] > x and y + altura > mouse[1] > y:
+        pygame.draw.rect(tela, cor_hover, (x, y, largura, altura), border_radius=8)
+        if click[0] == 1:
+            clicado = True
+    else:
+        pygame.draw.rect(tela, cor, (x, y, largura, altura), border_radius=8)
+
+    texto_img = fonte.render(texto, True, BRANCO)
+    texto_rect = texto_img.get_rect(center=(x + largura//2, y + altura//2))
+    tela.blit(texto_img, texto_rect)
+
+    return clicado
+
+def desenhar_balas(carro, tempo_atual):
+    balas = carro.balas_disponiveis(tempo_atual)
+    raio = 10
+    espacamento = 5
+    start_x = tela.get_width() - 20 - (balas * (2*raio + espacamento))
+    y = 20
+    for i in range(balas):
+        pygame.draw.circle(tela, AZUL_TI, (start_x + i*(2*raio + espacamento) + raio, y), raio)
+
+def desenhar_habilidade(tempo_habilidade_restante):
+    x = tela.get_width() - 220
+    y = 20
+    largura_total = 200
+    altura = 20
+    largura_atual = int(largura_total * (tempo_habilidade_restante / 5))
+    pygame.draw.rect(tela, PRETO, (x, y, largura_total, altura), 2)
+    pygame.draw.rect(tela, LARANJA, (x, y, largura_atual, altura))
+
+def detectar_ip():
+    try:
+        ip_atual = socket.gethostbyname(socket.gethostname())
+    except:
+        ip_atual = "127.0.0.1"
+    return ip_atual
+
+def carregar_recorde(usuario):
+    if not os.path.exists("recordes.txt"):
+        return 0
+    with open("recordes.txt", "r") as f:
+        for linha in f:
+            ip, valor = linha.strip().split(";")
+            if ip == usuario:
+                return int(valor)
+    return 0
+
+def salvar_recorde(usuario, recorde):
+    linhas = []
+    if os.path.exists("recordes.txt"):
+        with open("recordes.txt", "r") as f:
+            linhas = f.readlines()
+    encontrado = False
+    for i, linha in enumerate(linhas):
+        ip, valor = linha.strip().split(";")
+        if ip == usuario:
+            if int(valor) < recorde:
+                linhas[i] = f"{usuario};{recorde}\n"
+            encontrado = True
+    if not encontrado:
+        linhas.append(f"{usuario};{recorde}\n")
+    with open("recordes.txt", "w") as f:
+        f.writelines(linhas)
+
+# ---------------- TELAS ----------------
+def tela_inicial():
+    while True:
+        for evento in pygame.event.get():
+            if evento.type == pygame.QUIT:
+                pygame.quit()
+                sys.exit()
+
+        tela.fill(PRETO)
+        mostrar_texto("Bem vindo(a) ao Power Ride", AZUL_TI, tela.get_width()//2 - 140, tela.get_height()//4)
+
+        if botao("JOGAR", tela.get_width()//2 - 80, tela.get_height()//2 - 40, 160, 50, VERDE, (0,255,0)):
+            pygame.time.delay(150)
+            return
+        if botao("SAIR", tela.get_width()//2 - 80, tela.get_height()//2 + 40, 160, 50, VERMELHO, (255,0,0)):
+            pygame.quit()
+            sys.exit()
+
+        pygame.display.flip()
+        relogio.tick(FPS)
+
+def tela_selecao_plataforma():
+    while True:
+        for evento in pygame.event.get():
+            if evento.type == pygame.QUIT:
+                pygame.quit()
+                sys.exit()
+
+        tela.fill(PRETO)
+        mostrar_texto("Escolha sua plataforma", AZUL_TI, tela.get_width()//2 - 140, tela.get_height()//4)
+
+        if botao("PC (Emulador)", tela.get_width()//2 - 100, tela.get_height()//2 - 40, 200, 50, VERDE, (0,255,0)):
+            pygame.time.delay(150)
+            return "PC"
+        if botao("Mobile (Celular)", tela.get_width()//2 - 100, tela.get_height()//2 + 40, 200, 50, VERDE, (0,255,0)):
+            pygame.time.delay(150)
+            return "Mobile"
+
+        pygame.display.flip()
+        relogio.tick(FPS)
+
+# ---------------- SETAS MOBILE ----------------
+def desenhar_setas():
+    largura_seta, altura_seta = 80, 80
+    x_esq, y_seta = 50, ALTURA_MOBILE - 100
+    x_dir = LARGURA_MOBILE - 130
+
+    clicou_esq = botao("<", x_esq, y_seta, largura_seta, altura_seta, COR_SETA, COR_SETA_HOVER)
+    clicou_dir = botao(">", x_dir, y_seta, largura_seta, altura_seta, COR_SETA, COR_SETA_HOVER)
+
+    return clicou_esq, clicou_dir
+
+# ---------------- GAME LOOP PC ----------------
+def game_loop(usuario):
+    global tela
+    tela = pygame.display.set_mode((LARGURA_PC, ALTURA_PC))
+    while True:
+        carro = Carro()
+        obstaculos = []
+        tiros = []
+        powerups = []
+        pontos = 0
+        recorde = carregar_recorde(usuario)
+        game_over = False
+        esquerda = direita = False
+        spawn_event = pygame.USEREVENT + 1
+        pygame.time.set_timer(spawn_event, 600)
+        tempo_inicial = time.time()
+        tempo_habilidade_ativa = 0
+        ultimo_powerup_spawn = 0
+
+        # criar gerenciador de asfalto para PC
+        asfalto = AsfaltoManager(LARGURA_PC, ALTURA_PC, with_center_line=True)
+
+        while True:
+            tempo_jogo = time.time() - tempo_inicial
+
+            for evento in pygame.event.get():
+                if evento.type == pygame.QUIT:
+                    salvar_recorde(usuario, recorde)
+                    pygame.quit()
+                    sys.exit()
+                if evento.type == pygame.KEYDOWN:
+                    if evento.key == pygame.K_LEFT:
+                        esquerda = True
+                    if evento.key == pygame.K_RIGHT:
+                        direita = True
+                    if evento.key == pygame.K_UP and not game_over:
+                        carro.atirar(tiros, tempo_jogo)
+                if evento.type == pygame.KEYUP:
+                    if evento.key == pygame.K_LEFT:
+                        esquerda = False
+                    if evento.key == pygame.K_RIGHT:
+                        direita = False
+                if evento.type == spawn_event and not game_over:
+                    base_vel = 5 + pontos // 10
+                    obstaculos.append(Obstaculo(base_vel))
+
+            if tempo_jogo - ultimo_powerup_spawn >= 12 and not any(powerups):
+                powerups.append(PowerUp())
+                ultimo_powerup_spawn = tempo_jogo
+
+            if carro.habilidade_ativa:
+                tempo_habilidade_restante = 5 - (tempo_jogo - tempo_habilidade_ativa)
+                if tempo_habilidade_restante <= 0:
+                    carro.habilidade_ativa = False
+                    tempo_habilidade_restante = 0
+            else:
+                tempo_habilidade_restante = 0
+
+            # desenhar fundo de asfalto (scroll)
+            # velocidade do scroll aumenta levemente com pontos
+            scroll_speed = 3 + (pontos // 20)
+            asfalto.draw(tela, scroll_speed)
+
+            if not game_over:
+                carro.mover(esquerda, direita)
+
+                for obs in obstaculos[:]:
+                    obs.mover()
+                    obs.desenhar()
+                    if not obs.pontuado and obs.retangulo.top > carro.retangulo.bottom:
+                        pontos += 1
+                        obs.pontuado = True
+                    if obs.retangulo.top > ALTURA_PC:
+                        obstaculos.remove(obs)
+                    if carro.retangulo.colliderect(obs.retangulo) and not carro.habilidade_ativa:
+                        game_over = True
+
+                for tiro in tiros[:]:
+                    tiro.mover()
+                    tiro.desenhar()
+                    if tiro.retangulo.bottom < 0:
+                        tiros.remove(tiro)
+                    else:
+                        for obs in obstaculos[:]:
+                            if tiro.retangulo.colliderect(obs.retangulo):
+                                if tiro in tiros:
+                                    tiros.remove(tiro)
+                                obstaculos.remove(obs)
+                                pontos += 5
+                                break
+
+                for pu in powerups[:]:
+                    pu.mover()
+                    pu.desenhar()
+                    if carro.retangulo.colliderect(pu.retangulo):
+                        carro.habilidade_ativa = True
+                        tempo_habilidade_ativa = tempo_jogo
+                        powerups.remove(pu)
+                    elif pu.y - pu.raio > ALTURA_PC:
+                        powerups.remove(pu)
+
+            carro.desenhar(tempo_jogo)
+            mostrar_texto(f"Pontos: {pontos}", BRANCO, 10, 10)
+            if pontos > recorde:
+                recorde = pontos
+            mostrar_texto(f"Recorde: {recorde}", BRANCO, 10, 50)
+            desenhar_balas(carro, tempo_jogo)
+            if tempo_habilidade_restante > 0:
+                desenhar_habilidade(tempo_habilidade_restante)
+
+            if game_over:
+                mostrar_texto("GAME OVER!", VERMELHO, LARGURA_PC//2 - 100, ALTURA_PC//2 - 50)
+                if botao("REINICIAR", LARGURA_PC//2 - 80, ALTURA_PC//2, 160, 50, VERDE, (0,255,0)):
+                    salvar_recorde(usuario, recorde)
+                    break
+
+            pygame.display.flip()
+            relogio.tick(FPS)
+
+# ---------------- GAME LOOP MOBILE ----------------
+def game_loop_mobile(usuario):
+    global tela
+    tela = pygame.display.set_mode((LARGURA_MOBILE, ALTURA_MOBILE))
+    carro = Carro()
+    carro.retangulo.x = LARGURA_MOBILE//2 - 25
+    carro.retangulo.y = ALTURA_MOBILE - 120
+    obstaculos = []
+    tiros = []
+    powerups = []
+    pontos = 0
+    recorde = carregar_recorde(usuario)
+    game_over = False
+    spawn_event = pygame.USEREVENT + 1
+    pygame.time.set_timer(spawn_event, 600)
+    tempo_inicial = time.time()
+    tempo_habilidade_ativa = 0
+    ultimo_powerup_spawn = 0
+
+    # criar gerenciador de asfalto para mobile
+    asfalto = AsfaltoManager(LARGURA_MOBILE, ALTURA_MOBILE, with_center_line=True)
+
+    while True:
+        tempo_jogo = time.time() - tempo_inicial
+
+        for evento in pygame.event.get():
+            if evento.type == pygame.QUIT:
+                salvar_recorde(usuario, recorde)
+                pygame.quit()
+                sys.exit()
+            if evento.type == spawn_event and not game_over:
+                base_vel = 5 + pontos // 10
+                obstaculos.append(Obstaculo(base_vel))
+
+        esquerda, direita = desenhar_setas()
+        if pygame.mouse.get_pressed()[0] and not game_over:
+            carro.atirar(tiros, tempo_jogo)
+
+        if tempo_jogo - ultimo_powerup_spawn >= 12 and not any(powerups):
+            powerups.append(PowerUp())
+            ultimo_powerup_spawn = tempo_jogo
+
+        if carro.habilidade_ativa:
+            tempo_habilidade_restante = 5 - (tempo_jogo - tempo_habilidade_ativa)
+            if tempo_habilidade_restante <= 0:
+                carro.habilidade_ativa = False
+                tempo_habilidade_restante = 0
+        else:
+            tempo_habilidade_restante = 0
+
+        # scroll do asfalto
+        scroll_speed = 3 + (pontos // 20)
+        asfalto.draw(tela, scroll_speed)
+
+        if not game_over:
+            carro.mover(esquerda, direita)
+
+            for obs in obstaculos[:]:
+                obs.mover()
+                obs.desenhar()
+                if not obs.pontuado and obs.retangulo.top > carro.retangulo.bottom:
+                    pontos += 1
+                    obs.pontuado = True
+                if obs.retangulo.top > ALTURA_MOBILE:
+                    obstaculos.remove(obs)
+                if carro.retangulo.colliderect(obs.retangulo) and not carro.habilidade_ativa:
+                    game_over = True
+
+            for tiro in tiros[:]:
+                tiro.mover()
+                tiro.desenhar()
+                if tiro.retangulo.bottom < 0:
+                    tiros.remove(tiro)
+                else:
+                    for obs in obstaculos[:]:
+                        if tiro.retangulo.colliderect(obs.retangulo):
+                            if tiro in tiros:
+                                tiros.remove(tiro)
+                            obstaculos.remove(obs)
+                            pontos += 5
+                            break
+
+            for pu in powerups[:]:
+                pu.mover()
+                pu.desenhar()
+                if carro.retangulo.colliderect(pu.retangulo):
+                    carro.habilidade_ativa = True
+                    tempo_habilidade_ativa = tempo_jogo
+                    powerups.remove(pu)
+                elif pu.y - pu.raio > ALTURA_MOBILE:
+                    powerups.remove(pu)
+
+        carro.desenhar(tempo_jogo)
+        mostrar_texto(f"Pontos: {pontos}", BRANCO, 10, 10)
+        if pontos > recorde:
+            recorde = pontos
+        mostrar_texto(f"Recorde: {recorde}", BRANCO, 10, 50)
+        desenhar_balas(carro, tempo_jogo)
+        if tempo_habilidade_restante > 0:
+            desenhar_habilidade(tempo_habilidade_restante)
+
+        if game_over:
+            mostrar_texto("GAME OVER!", VERMELHO, LARGURA_MOBILE//2 - 100, ALTURA_MOBILE//2 - 50)
+            if botao("REINICIAR", LARGURA_MOBILE//2 - 80, ALTURA_MOBILE//2, 160, 50, VERDE, (0,255,0)):
+                salvar_recorde(usuario, recorde)
+                game_loop_mobile(usuario)
+                return
+
+        pygame.display.flip()
+        relogio.tick(FPS)
+
+# ---------------- INICIALIZAÇÃO DO JOGO ----------------
+def main():
+    usuario = detectar_ip()
+    tela_inicial()
+    plataforma = tela_selecao_plataforma()
+    if plataforma == "PC":
+        game_loop(usuario)
+    else:
+        game_loop_mobile(usuario)
+
+if __name__ == "__main__":
+    main()
